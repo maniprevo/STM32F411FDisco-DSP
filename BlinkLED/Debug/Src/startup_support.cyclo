@@ -1,0 +1,2 @@
+../Src/startup_support.c:6:6:SystemInit	1
+../Src/startup_support.c:12:6:__libc_init_array	1

@@ -1,0 +1,224 @@
+/* Cooperative FFT and framed telemetry; included after uart_send() in main.c. */
+#pragma once
+#include "spectrum_tables.h"
+
+#define SPECTRUM_N 2048U
+#define SPECTRUM_BARS 48U
+#define SPECTRUM_INTERVAL 3200U
+
+enum spectrum_job { SPEC_IDLE, SPEC_PREPARE, SPEC_FFT, SPEC_BANDS };
+static enum spectrum_job spectrum_job;
+static int16_t spectrum_pcm[SPECTRUM_N];
+static float spectrum_real[SPECTRUM_N];
+static float spectrum_imag[SPECTRUM_N];
+static unsigned spectrum_count, spectrum_work, spectrum_span;
+static uint32_t spectrum_frame, spectrum_next, spectrum_end_frame, spectrum_sequence;
+static enum audio_band spectrum_mode;
+static bool spectrum_mode_pending;
+static float spectrum_sum_power, spectrum_peak;
+static float spectrum_agc, spectrum_limiter;
+
+static void spectrum_start(enum audio_band band)
+{
+    spectrum_job = SPEC_IDLE;
+    spectrum_count = 0U;
+    spectrum_frame = 0U;
+    spectrum_next = 0U;
+    spectrum_sequence = 0U;
+    spectrum_mode = band;
+    spectrum_mode_pending = spectrum_enabled;
+}
+
+static void spectrum_stop(void)
+{
+    spectrum_enabled = false;
+    spectrum_job = SPEC_IDLE;
+    spectrum_count = 0U;
+    spectrum_mode_pending = false;
+}
+
+static void spectrum_mode_change(enum audio_band band)
+{
+    spectrum_job = SPEC_IDLE;
+    spectrum_count = 0U;
+    spectrum_next = spectrum_frame;
+    spectrum_mode = band;
+    spectrum_mode_pending = spectrum_enabled;
+}
+
+static void spectrum_capture(uint16_t pcm, enum audio_band band)
+{
+    if (!spectrum_enabled) return;
+    ++spectrum_frame;
+    if (band != spectrum_mode) spectrum_mode_change(band);
+    if (spectrum_job != SPEC_IDLE || (spectrum_count == 0U &&
+        (int32_t)(spectrum_frame - spectrum_next) < 0)) return;
+    if (spectrum_count == 0U) spectrum_next = spectrum_frame + SPECTRUM_INTERVAL;
+    int32_t value = pcm;
+    if (value >= 32768) value -= 65536;
+    spectrum_pcm[spectrum_count++] = (int16_t)value;
+    if (spectrum_count == SPECTRUM_N)
+    {
+        spectrum_end_frame = spectrum_frame;
+        spectrum_agc = agc_gain;
+        spectrum_limiter = limiter_gain;
+        spectrum_sum_power = 0.0f;
+        spectrum_peak = 0.0f;
+        spectrum_work = 0U;
+        spectrum_job = SPEC_PREPARE;
+    }
+}
+
+static void spectrum_put32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0U; i < 4U; ++i) p[i] = (uint8_t)(value >> (8U * i));
+}
+
+static void spectrum_put_float(uint8_t *p, float value)
+{
+    union { float f; uint32_t u; } bits;
+    bits.f = value;
+    spectrum_put32(p, bits.u);
+}
+
+/* Positive-power log: exponent extraction plus an atanh-series mantissa.
+ * Avoids linking libm and is accurate enough for 0.01 dB telemetry.
+ */
+static float spectrum_power_db(float power)
+{
+    if (power <= 1.0e-12f) return -120.0f;
+    union { float f; uint32_t u; } bits;
+    bits.f = power;
+    int exponent = (int)((bits.u >> 23) & 255U) - 127;
+    bits.u = (bits.u & 0x7fffffU) | 0x3f800000U;
+    float z = (bits.f - 1.0f) / (bits.f + 1.0f);
+    float z2 = z * z;
+    float logarithm = 2.0f * z * (1.0f + z2 * (1.0f / 3.0f +
+        z2 * (1.0f / 5.0f + z2 * (1.0f / 7.0f + z2 / 9.0f))));
+    return 3.0102999566f * ((float)exponent + 1.4426950409f * logarithm);
+}
+
+static void spectrum_send(uint8_t type, const uint8_t *payload, unsigned length)
+{
+    /* Reserve queue capacity for normal playback responses. Drop display
+     * frames instead of ever blocking the audio on telemetry congestion.
+     */
+    if (uart_tx_free() < length + 8U + 32U) return;
+    uint8_t packet[132];
+    packet[0] = 0xa5U;
+    packet[1] = 0x5aU;
+    packet[2] = 1U;
+    packet[3] = type;
+    packet[4] = (uint8_t)length;
+    packet[5] = (uint8_t)(length >> 8);
+    for (unsigned i = 0U; i < length; ++i) packet[6U + i] = payload[i];
+    uint16_t crc = 0xffffU;
+    for (unsigned i = 2U; i < 6U + length; ++i)
+    {
+        crc ^= (uint16_t)packet[i] << 8;
+        for (unsigned bit = 0U; bit < 8U; ++bit)
+            crc = (uint16_t)((crc & 0x8000U) ? ((uint32_t)crc << 1) ^ 0x1021U : (uint32_t)crc << 1);
+    }
+    packet[6U + length] = (uint8_t)crc;
+    packet[7U + length] = (uint8_t)(crc >> 8);
+    for (unsigned i = 0U; i < length + 8U; ++i) uart_send(packet[i]);
+}
+
+static void spectrum_service(enum audio_band band, bool active)
+{
+    if (!spectrum_enabled || !active) return;
+    if (spectrum_mode_pending)
+    {
+        uint8_t payload[5];
+        payload[0] = (uint8_t)band;
+        spectrum_put32(payload + 1, spectrum_frame);
+        spectrum_send(2U, payload, sizeof payload);
+        spectrum_mode_pending = false;
+    }
+    if (spectrum_job == SPEC_PREPARE)
+    {
+        unsigned end = spectrum_work + 64U;
+        if (end > SPECTRUM_N) end = SPECTRUM_N;
+        for (; spectrum_work < end; ++spectrum_work)
+        {
+            unsigned value = spectrum_work, reversed = 0U;
+            for (unsigned bit = 0U; bit < 11U; ++bit)
+            {
+                reversed = (reversed << 1) | (value & 1U);
+                value >>= 1;
+            }
+            float sample = (float)spectrum_pcm[spectrum_work] * (1.0f / 32768.0f);
+            spectrum_sum_power += sample * sample;
+            float magnitude = (sample < 0.0f) ? -sample : sample;
+            if (magnitude > spectrum_peak) spectrum_peak = magnitude;
+            spectrum_real[reversed] = sample * spectrum_window[spectrum_work];
+            spectrum_imag[reversed] = 0.0f;
+        }
+        if (spectrum_work == SPECTRUM_N)
+        {
+            spectrum_span = 2U;
+            spectrum_work = 0U;
+            spectrum_job = SPEC_FFT;
+        }
+    }
+    else if (spectrum_job == SPEC_FFT)
+    {
+        unsigned half = spectrum_span / 2U;
+        for (unsigned budget = 0U; budget < 64U; ++budget)
+        {
+            unsigned j = spectrum_work % half;
+            unsigned first = (spectrum_work / half) * spectrum_span + j;
+            unsigned second = first + half;
+            unsigned twiddle = j * (SPECTRUM_N / spectrum_span);
+            float wr = spectrum_cos[twiddle], wi = spectrum_sin[twiddle];
+            float tr = wr * spectrum_real[second] - wi * spectrum_imag[second];
+            float ti = wr * spectrum_imag[second] + wi * spectrum_real[second];
+            float ar = spectrum_real[first], ai = spectrum_imag[first];
+            spectrum_real[first] = ar + tr;
+            spectrum_imag[first] = ai + ti;
+            spectrum_real[second] = ar - tr;
+            spectrum_imag[second] = ai - ti;
+            if (++spectrum_work == SPECTRUM_N / 2U)
+            {
+                spectrum_work = 0U;
+                spectrum_span *= 2U;
+                if (spectrum_span > SPECTRUM_N) spectrum_job = SPEC_BANDS;
+                break;
+            }
+        }
+    }
+    else if (spectrum_job == SPEC_BANDS)
+    {
+        uint8_t payload[124];
+        spectrum_put32(payload, ++spectrum_sequence);
+        spectrum_put32(payload + 4, spectrum_end_frame);
+        payload[8] = (uint8_t)spectrum_mode;
+        payload[9] = AGC_ENABLED ? 1U : 0U;
+        payload[10] = SPECTRUM_BARS;
+        payload[11] = 0U;
+        spectrum_put_float(payload + 12, spectrum_agc);
+        spectrum_put_float(payload + 16, spectrum_limiter);
+        spectrum_put_float(payload + 20, spectrum_power_db(spectrum_sum_power / SPECTRUM_N));
+        spectrum_put_float(payload + 24, spectrum_power_db(spectrum_peak * spectrum_peak));
+        const float scale = 4.0f / (1023.5f * 1023.5f);
+        for (unsigned bar = 0U; bar < SPECTRUM_BARS; ++bar)
+        {
+            float maximum = 0.0f;
+            for (unsigned bin = spectrum_first_bin[bar]; bin < spectrum_end_bin[bar]; ++bin)
+            {
+                float re = spectrum_real[bin], im = spectrum_imag[bin];
+                float power = (re * re + im * im) * scale;
+                if (bin == 0U || bin == SPECTRUM_N / 2U) power *= 0.25f;
+                if (power > maximum) maximum = power;
+            }
+            float db = spectrum_power_db(maximum);
+            if (db > 0.0f) db = 0.0f;
+            int16_t code = (int16_t)(db * 100.0f - 0.5f);
+            payload[28U + 2U * bar] = (uint8_t)code;
+            payload[29U + 2U * bar] = (uint8_t)((uint16_t)code >> 8);
+        }
+        spectrum_send(1U, payload, sizeof payload);
+        spectrum_count = 0U;
+        spectrum_job = SPEC_IDLE;
+    }
+}
