@@ -1,0 +1,48 @@
+Spectrum UI and STM32F411 firmware development
+
+Continue development of my Windows STM32 Audio Spectrum player and the
+STM32F411E-DISCO (STM32F411VET6) bare-metal firmware. Start by reading the
+current files and checking how the requested change affects the PC player
+and board firmware.
+
+Project locations
+- Spectrum UI and player: C:\ManiDoc\Projects\Qeemind\stm32f411e-disco-wav
+- Authoritative CubeIDE firmware: C:\ManiDoc\STM32Projects\BlinkLED
+- Firmware entry point: C:\ManiDoc\STM32Projects\BlinkLED\Src\main.c
+- Firmware spectrum headers: C:\ManiDoc\STM32Projects\BlinkLED\Inc
+- Development backups: C:\ManiDoc\Projects\Qeemind\AudioBackups
+
+Current setup
+- The UI starts in play_wav.py and is implemented in spectrum_analyzer.py.
+  serial_reconnect.py handles USB serial detection and reconnects.
+- The copies of main.c and the spectrum headers in the player folder
+  include the authoritative firmware files. Inspect the authoritative
+  sources before editing firmware.
+- The normal stereo configuration uses 32 kHz, signed 16-bit PCM audio,
+  2,000,000 baud, and automatic COM-port detection. The CubeIDE stereo
+  build uses Cortex-M4 hardware floating point and -O3. Check the current
+  project configuration before changing compiler or clock settings.
+- Audio plays through the Discovery board's headphone jack. Preserve the
+  established blue USER button and LED behavior unless I ask to change it.
+- Preserve saved crossover, audio, preset, graph layout, and playlist
+  settings. Playlist entries reference audio files at their original paths.
+
+Development and verification
+- Reuse existing player and firmware interfaces. If the UART protocol
+  changes, update both ends and verify that the build and launch settings
+  agree.
+- Run the relevant Python tests or import checks for player changes.
+  For firmware changes, build the relevant configuration and distinguish
+  a successful build from on-board playback or headphone verification.
+- To launch the saved stereo playlist from the live player folder, use
+  run_stereo_playlist.ps1. If the COM port must be chosen manually, pass
+  -Port with the detected port. Python needs Tk, NumPy and pySerial.
+  FFmpeg is used for audio conversion.
+- For a development-only backup, preserve the two project folders in
+  their relative layout under C:\ManiDoc. Keep source, project and build
+  configuration, startup/linker files, launchers, and saved settings.
+  Exclude audio files, compiled outputs, virtual environments, caches,
+  diagnostic logs, and historical copies.
+
+Next development request:
+[Describe the feature or issue here.]
